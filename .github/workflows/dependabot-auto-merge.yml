@@ -1,0 +1,82 @@
+# Merge Dependabot pull requests after the Netlify deploy previews pass.
+#
+# Netlify reports each deploy preview as a commit status. Each new status
+# starts this workflow from master (the "status" event). The job finds the
+# open Dependabot pull request whose head is that commit. It merges the pull
+# request with a merge commit only when both Netlify deploy previews are
+# "success". The job never checks out or runs code from the pull request.
+#
+# A merge made with GITHUB_TOKEN does not start other workflows on push
+# (for example node.js.yml). Netlify deploys master through its own GitHub
+# App, so the production deploy still runs.
+name: Dependabot auto-merge
+
+on: status
+
+permissions:
+  contents: write       # merge the pull request
+  pull-requests: write  # merge the pull request
+  statuses: read        # read the Netlify commit statuses
+
+jobs:
+  merge:
+    # Netlify sends "pending" first. Only a "success" status can open the gate.
+    if: >-
+      github.event.state == 'success' &&
+      startsWith(github.event.context, 'netlify/') &&
+      endsWith(github.event.context, '/deploy-preview')
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    # Both Netlify sites report on the same commit. Run one job at a time per
+    # commit, so that two jobs do not try to merge the same pull request.
+    concurrency:
+      group: dependabot-auto-merge-${{ github.event.sha }}
+    env:
+      GH_TOKEN: ${{ github.token }}
+      GH_REPO: ${{ github.repository }}
+      SHA: ${{ github.event.sha }}
+      REQUIRED_CONTEXTS: >-
+        netlify/distancecalculator/deploy-preview
+        netlify/calculatordistance/deploy-preview
+    steps:
+      - name: Merge the Dependabot pull request when the deploy previews pass
+        shell: bash
+        run: |
+          # Find the open pull request from dependabot[bot] in this repository
+          # (not a fork) whose head is this commit.
+          pr=$(gh api "repos/$GH_REPO/commits/$SHA/pulls" --jq '
+            [.[] | select(.state == "open"
+                          and .user.login == "dependabot[bot]"
+                          and .head.repo.full_name == .base.repo.full_name
+                          and .head.sha == env.SHA) | .number] | first // empty')
+          if [ -z "$pr" ]; then
+            echo "No open Dependabot pull request has head $SHA. Nothing to do."
+            exit 0
+          fi
+
+          # Do not merge commits that a person added to the Dependabot branch.
+          only_dependabot=$(gh api "repos/$GH_REPO/pulls/$pr/commits" \
+            --jq 'all(.[]; .author.login == "dependabot[bot]")')
+          if [ "$only_dependabot" != true ]; then
+            echo "::notice::#$pr has commits from other authors. Merge it by hand."
+            exit 0
+          fi
+
+          # Each required Netlify status must be "success", and no other status
+          # may fail or wait.
+          status=$(gh api "repos/$GH_REPO/commits/$SHA/status?per_page=100")
+          for ctx in $REQUIRED_CONTEXTS; do
+            state=$(jq -r --arg ctx "$ctx" \
+              '.statuses[] | select(.context == $ctx) | .state' <<< "$status")
+            if [ "$state" != success ]; then
+              echo "$ctx is '${state:-missing}'. The next status event checks again."
+              exit 0
+            fi
+          done
+          if [ "$(jq -r .state <<< "$status")" != success ]; then
+            echo "::notice::The combined status of $SHA is not success. Do not merge #$pr."
+            exit 0
+          fi
+
+          # Fail if the pull request head moved after the checks above.
+          gh pr merge "$pr" --merge --match-head-commit "$SHA"
